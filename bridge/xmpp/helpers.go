@@ -15,16 +15,18 @@ func getAvatar(av map[string]string, userid string, general *config.Protocol) st
 		id := pathRegex.ReplaceAllString(userid, "_")
 		return general.MediaServerDownload + "/" + hash + "/" + id + ".png"
 	}
+
 	return ""
 }
 
 func (b *Bxmpp) cacheAvatar(msg *config.Message) string {
-	fi := msg.Extra["file"][0].(config.FileInfo)
+	fi, _ := msg.Extra["file"][0].(config.FileInfo)
 	/* if we have a sha we have successfully uploaded the file to the media server,
 	so we can now cache the sha */
 	if fi.SHA != "" {
 		b.Log.Debugf("Added %s to %s in avatarMap", fi.SHA, msg.UserID)
 		b.avatarMap[msg.UserID] = fi.SHA
 	}
+
 	return ""
 }

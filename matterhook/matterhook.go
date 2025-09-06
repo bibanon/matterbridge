@@ -1,4 +1,4 @@
-//Package matterhook provides interaction with mattermost incoming/outgoing webhooks
+// Package matterhook provides interaction with mattermost incoming/outgoing webhooks
 package matterhook
 
 import (
@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"net"
 	"net/http"
@@ -41,9 +40,9 @@ type IMessage struct {
 	Timestamp   string `schema:"timestamp"`
 	UserID      string `schema:"user_id"`
 	UserName    string `schema:"user_name"`
-	PostId      string `schema:"post_id"` //nolint:golint
+	PostId      string `schema:"post_id"`
 	RawText     string `schema:"raw_text"`
-	ServiceId   string `schema:"service_id"` //nolint:golint
+	ServiceId   string `schema:"service_id"`
 	Text        string `schema:"text"`
 	TriggerWord string `schema:"trigger_word"`
 	FileIDs     string `schema:"file_ids"`
@@ -51,12 +50,13 @@ type IMessage struct {
 
 // Client for Mattermost.
 type Client struct {
+	Config
+
 	// URL for incoming webhooks on mattermost.
-	Url        string // nolint:golint
+	Url        string
 	In         chan IMessage
 	Out        chan OMessage
 	httpclient *http.Client
-	Config
 }
 
 // Config for client.
@@ -73,14 +73,17 @@ func New(url string, config Config) *Client {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: config.InsecureSkipVerify}, //nolint:gosec
 	}
+
 	c.httpclient = &http.Client{Transport: tr}
 	if !c.DisableServer {
 		_, _, err := net.SplitHostPort(c.BindAddress)
 		if err != nil {
 			log.Fatalf("incorrect bindaddress %s", c.BindAddress)
 		}
+
 		go c.StartServer()
 	}
+
 	return c
 }
 
@@ -95,45 +98,62 @@ func (c *Client) StartServer() {
 		Addr:         c.BindAddress,
 	}
 	log.Printf("Listening on http://%v...\n", c.BindAddress)
-	if err := srv.ListenAndServe(); err != nil {
+
+	err := srv.ListenAndServe()
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
 // ServeHTTP implementation.
 func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
+	if r.Method != http.MethodPost {
 		log.Println("invalid " + r.Method + " connection from " + r.RemoteAddr)
 		http.NotFound(w, r)
+
 		return
 	}
+
 	msg := IMessage{}
+
 	err := r.ParseForm()
 	if err != nil {
 		log.Println(err)
 		http.NotFound(w, r)
+
 		return
 	}
-	defer r.Body.Close()
+
+	defer func() {
+		_ = r.Body.Close()
+	}()
+
 	decoder := schema.NewDecoder()
+
 	err = decoder.Decode(&msg, r.PostForm)
 	if err != nil {
 		log.Println(err)
 		http.NotFound(w, r)
+
 		return
 	}
+
 	if msg.Token == "" {
 		log.Println("no token from " + r.RemoteAddr)
 		http.NotFound(w, r)
+
 		return
 	}
+
 	if c.Token != "" {
 		if msg.Token != c.Token {
 			log.Println("invalid token " + msg.Token + " from " + r.RemoteAddr)
 			http.NotFound(w, r)
+
 			return
 		}
 	}
+
 	c.In <- msg
 }
 
@@ -143,6 +163,7 @@ func (c *Client) Receive() IMessage {
 	for msg := range c.In {
 		return msg
 	}
+
 	return msg
 }
 
@@ -152,17 +173,25 @@ func (c *Client) Send(msg OMessage) error {
 	if err != nil {
 		return err
 	}
+
 	resp, err := c.httpclient.Post(c.Url, "application/json", bytes.NewReader(buf))
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	// Read entire body to completion to re-use keep-alive connections.
-	io.Copy(ioutil.Discard, resp.Body)
+	_, err = io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		return err
+	}
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
+
 	return nil
 }

@@ -1,7 +1,6 @@
 package bkeybase
 
 import (
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,23 +12,26 @@ import (
 
 // Bkeybase bridge structure
 type Bkeybase struct {
+	*bridge.Config
+
 	kbc     *kbchat.API
 	user    string
 	channel string
 	team    string
-	*bridge.Config
 }
 
 // New initializes Bkeybase object and sets team
 func New(cfg *bridge.Config) bridge.Bridger {
 	b := &Bkeybase{Config: cfg}
-	b.team = b.Config.GetString("Team")
+	b.team = b.GetString("Team")
+
 	return b
 }
 
 // Connect starts keybase API and listener loop
 func (b *Bkeybase) Connect() error {
 	var err error
+
 	b.Log.Infof("Connecting %s", b.GetString("Team"))
 
 	// use default keybase location (`keybase`)
@@ -37,9 +39,12 @@ func (b *Bkeybase) Connect() error {
 	if err != nil {
 		return err
 	}
+
 	b.user = b.kbc.GetUsername()
 	b.Log.Info("Connection succeeded")
+
 	go b.handleKeybase()
+
 	return nil
 }
 
@@ -50,10 +55,13 @@ func (b *Bkeybase) Disconnect() error {
 
 // JoinChannel sets channel name in struct
 func (b *Bkeybase) JoinChannel(channel config.ChannelInfo) error {
-	if _, err := b.kbc.JoinChannel(b.team, channel.Name); err != nil {
+	_, err := b.kbc.JoinChannel(b.team, channel.Name)
+	if err != nil {
 		return err
 	}
+
 	b.channel = channel.Name
+
 	return nil
 }
 
@@ -74,19 +82,24 @@ func (b *Bkeybase) Send(msg config.Message) (string, error) {
 
 	if len(msg.Extra["file"]) > 0 {
 		// Upload a file
-		dir, err := ioutil.TempDir("", "matterbridge")
+		dir, err := os.MkdirTemp("", "matterbridge")
 		if err != nil {
 			return "", err
 		}
-		defer os.RemoveAll(dir)
+
+		defer func() {
+			_ = os.RemoveAll(dir)
+		}()
 
 		for _, f := range msg.Extra["file"] {
-			fname := f.(config.FileInfo).Name
-			fdata := *f.(config.FileInfo).Data
-			fcaption := f.(config.FileInfo).Comment
+			fcast, _ := f.(config.FileInfo)
+			fname := fcast.Name
+			fdata := *fcast.Data
+			fcaption := fcast.Comment
 			fpath := filepath.Join(dir, fname)
 
-			if err = ioutil.WriteFile(fpath, fdata, 0600); err != nil {
+			err = os.WriteFile(fpath, fdata, 0600)
+			if err != nil {
 				return "", err
 			}
 
@@ -98,9 +111,11 @@ func (b *Bkeybase) Send(msg config.Message) (string, error) {
 
 	// Send regular message
 	text := msg.Username + msg.Text
+
 	resp, err := b.kbc.SendMessageByTeamName(b.team, &b.channel, text)
 	if err != nil {
 		return "", err
 	}
+
 	return strconv.Itoa(int(*resp.Result.MessageID)), err
 }

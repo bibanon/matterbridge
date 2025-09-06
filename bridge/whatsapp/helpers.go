@@ -36,7 +36,7 @@ func qrFromTerminal(invert bool) chan string {
 
 func (b *Bwhatsapp) readSession() (whatsapp.Session, error) {
 	session := whatsapp.Session{}
-	sessionFile := b.Config.GetString(sessionFile)
+	sessionFile := b.GetString(sessionFile)
 
 	if sessionFile == "" {
 		return session, errors.New("if you won't set SessionFile then you will need to scan QR code on every restart")
@@ -47,7 +47,9 @@ func (b *Bwhatsapp) readSession() (whatsapp.Session, error) {
 		return session, err
 	}
 
-	defer file.Close()
+	defer func() {
+		_ = file.Close()
+	}()
 
 	decoder := gob.NewDecoder(file)
 
@@ -55,7 +57,7 @@ func (b *Bwhatsapp) readSession() (whatsapp.Session, error) {
 }
 
 func (b *Bwhatsapp) writeSession(session whatsapp.Session) error {
-	sessionFile := b.Config.GetString(sessionFile)
+	sessionFile := b.GetString(sessionFile)
 
 	if sessionFile == "" {
 		// we already sent a warning while starting the bridge, so let's be quiet here
@@ -67,7 +69,9 @@ func (b *Bwhatsapp) writeSession(session whatsapp.Session) error {
 		return err
 	}
 
-	defer file.Close()
+	defer func() {
+		_ = file.Close()
+	}()
 
 	encoder := gob.NewEncoder(file)
 
@@ -111,7 +115,8 @@ func (b *Bwhatsapp) getSenderName(senderJid string) string {
 	}
 
 	// try to reload this contact
-	if _, err := b.conn.Contacts(); err != nil {
+	_, err := b.conn.Contacts()
+	if err != nil {
 		b.Log.Errorf("error on update of contacts: %v", err)
 	}
 

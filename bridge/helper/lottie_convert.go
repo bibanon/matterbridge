@@ -3,7 +3,6 @@
 package helper
 
 import (
-	"io/ioutil"
 	"os"
 	"os/exec"
 
@@ -23,34 +22,42 @@ func CanConvertTgsToX() error {
 // This relies on an external command, which is ugly, but works.
 func ConvertTgsToX(data *[]byte, outputFormat string, logger *logrus.Entry) error {
 	// lottie can't handle input from a pipe, so write to a temporary file:
-	tmpInFile, err := ioutil.TempFile(os.TempDir(), "matterbridge-lottie-input-*.tgs")
+	tmpInFile, err := os.CreateTemp(os.TempDir(), "matterbridge-lottie-input-*.tgs")
 	if err != nil {
 		return err
 	}
+
 	tmpInFileName := tmpInFile.Name()
+
 	defer func() {
-		if removeErr := os.Remove(tmpInFileName); removeErr != nil {
+		removeErr := os.Remove(tmpInFileName)
+		if removeErr != nil {
 			logger.Errorf("Could not delete temporary (input) file %s: %v", tmpInFileName, removeErr)
 		}
 	}()
 	// lottie can handle writing to a pipe, but there is no way to do that platform-independently.
 	// "/dev/stdout" won't work on Windows, and "-" upsets Cairo for some reason. So we need another file:
-	tmpOutFile, err := ioutil.TempFile(os.TempDir(), "matterbridge-lottie-output-*.data")
+	tmpOutFile, err := os.CreateTemp(os.TempDir(), "matterbridge-lottie-output-*.data")
 	if err != nil {
 		return err
 	}
+
 	tmpOutFileName := tmpOutFile.Name()
+
 	defer func() {
-		if removeErr := os.Remove(tmpOutFileName); removeErr != nil {
+		removeErr := os.Remove(tmpOutFileName)
+		if removeErr != nil {
 			logger.Errorf("Could not delete temporary (output) file %s: %v", tmpOutFileName, removeErr)
 		}
 	}()
 
-	if _, writeErr := tmpInFile.Write(*data); writeErr != nil {
+	_, writeErr := tmpInFile.Write(*data)
+	if writeErr != nil {
 		return writeErr
 	}
 	// Must close before calling lottie to avoid data races:
-	if closeErr := tmpInFile.Close(); closeErr != nil {
+	closeErr := tmpInFile.Close()
+	if closeErr != nil {
 		return closeErr
 	}
 
@@ -64,25 +71,26 @@ func ConvertTgsToX(data *[]byte, outputFormat string, logger *logrus.Entry) erro
 		// 'stderr' already contains some parts of Stderr, because it was set to 'nil'.
 		return stderr
 	}
-	dataContents, err := ioutil.ReadFile(tmpOutFileName)
+
+	dataContents, err := os.ReadFile(tmpOutFileName)
 	if err != nil {
 		return err
 	}
 
 	*data = dataContents
+
 	return nil
 }
 
 func SupportsFormat(format string) bool {
 	switch format {
 	case "png":
-		fallthrough
+		return false
 	case "webp":
 		return true
 	default:
 		return false
 	}
-	return false
 }
 
 func LottieBackend() string {

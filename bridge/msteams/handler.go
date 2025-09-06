@@ -3,7 +3,7 @@ package bmsteams
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"strings"
 
 	"github.com/42wim/matterbridge/bridge/config"
@@ -17,15 +17,20 @@ func (b *Bmsteams) findFile(weburl string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
 	itemRB.Workbook().Worksheets()
 	b.gc.Workbooks()
+
 	item, err := itemRB.Request().Get(b.ctx)
 	if err != nil {
 		return "", err
 	}
+
 	if url, ok := item.GetAdditionalData("@microsoft.graph.downloadUrl"); ok {
-		return url.(string), nil
+		url2, _ := url.(string)
+		return url2, nil
 	}
+
 	return "", nil
 }
 
@@ -47,21 +52,22 @@ func (b *Bmsteams) handleDownloadFile(rmsg *config.Message, filename, weburl str
 	comment := rmsg.Text
 	rmsg.Text = ""
 	helper.HandleDownloadData(b.Log, rmsg, filename, comment, weburl, data, b.General)
+
 	return nil
 }
 
 func (b *Bmsteams) handleAttachments(rmsg *config.Message, msg msgraph.ChatMessage) {
 	for _, a := range msg.Attachments {
-		//remove the attachment tags from the text
+		// remove the attachment tags from the text
 		rmsg.Text = attachRE.ReplaceAllString(rmsg.Text, "")
 
-		//handle a code snippet (code block)
+		// handle a code snippet (code block)
 		if *a.ContentType == "application/vnd.microsoft.card.codesnippet" {
 			b.handleCodeSnippet(rmsg, a)
 			continue
 		}
 
-		//handle the download
+		// handle the download
 		err := b.handleDownloadFile(rmsg, *a.Name, *a.ContentURL)
 		if err != nil {
 			b.Log.Errorf("download of %s failed: %s", *a.Name, err)
@@ -76,26 +82,34 @@ type AttachContent struct {
 
 func (b *Bmsteams) handleCodeSnippet(rmsg *config.Message, attach msgraph.ChatMessageAttachment) {
 	var content AttachContent
+
 	err := json.Unmarshal([]byte(*attach.Content), &content)
 	if err != nil {
 		b.Log.Errorf("unmarshal codesnippet failed: %s", err)
 		return
 	}
+
 	s := strings.Split(content.CodeSnippetURL, "/")
 	if len(s) != 13 {
 		b.Log.Errorf("codesnippetUrl has unexpected size: %s", content.CodeSnippetURL)
 		return
 	}
+
 	resp, err := b.gc.Teams().Request().Client().Get(content.CodeSnippetURL)
 	if err != nil {
 		b.Log.Errorf("retrieving snippet content failed:%s", err)
 		return
 	}
-	defer resp.Body.Close()
-	res, err := ioutil.ReadAll(resp.Body)
+
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	res, err := io.ReadAll(resp.Body)
 	if err != nil {
 		b.Log.Errorf("reading snippet data failed: %s", err)
 		return
 	}
+
 	rmsg.Text = rmsg.Text + "\n```" + content.Language + "\n" + string(res) + "\n```\n"
 }

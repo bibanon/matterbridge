@@ -22,12 +22,14 @@ func (b *Bmattermost) doConnectWebhookBind() error {
 			})
 	case b.GetString("Token") != "":
 		b.Log.Info("Connecting using token (sending)")
+
 		err := b.apiLogin()
 		if err != nil {
 			return err
 		}
 	case b.GetString("Login") != "":
 		b.Log.Info("Connecting using login/password (sending)")
+
 		err := b.apiLogin()
 		if err != nil {
 			return err
@@ -40,11 +42,13 @@ func (b *Bmattermost) doConnectWebhookBind() error {
 				BindAddress:        b.GetString("WebhookBindAddress"),
 			})
 	}
+
 	return nil
 }
 
 func (b *Bmattermost) doConnectWebhookURL() error {
 	b.Log.Info("Connecting using webhookurl (sending)")
+
 	b.mh = matterhook.New(b.GetString("WebhookURL"),
 		matterhook.Config{
 			InsecureSkipVerify: b.GetBool("SkipTLSVerify"),
@@ -52,17 +56,20 @@ func (b *Bmattermost) doConnectWebhookURL() error {
 		})
 	if b.GetString("Token") != "" {
 		b.Log.Info("Connecting using token (receiving)")
+
 		err := b.apiLogin()
 		if err != nil {
 			return err
 		}
 	} else if b.GetString("Login") != "" {
 		b.Log.Info("Connecting using login/password (receiving)")
+
 		err := b.apiLogin()
 		if err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -77,36 +84,42 @@ func (b *Bmattermost) apiLogin() error {
 	if b.GetBool("debug") {
 		b.mc.SetLogLevel("debug")
 	}
+
 	b.mc.SkipTLSVerify = b.GetBool("SkipTLSVerify")
 	b.mc.SkipVersionCheck = b.GetBool("SkipVersionCheck")
 	b.mc.NoTLS = b.GetBool("NoTLS")
 	b.Log.Infof("Connecting %s (team: %s) on %s", b.GetString("Login"), b.GetString("Team"), b.GetString("Server"))
 
-	if err := b.mc.Login(); err != nil {
+	err := b.mc.Login()
+	if err != nil {
 		return err
 	}
 
 	b.Log.Info("Connection succeeded")
 	b.TeamID = b.mc.GetTeamID()
+
 	return nil
 }
 
 // replaceAction replace the message with the correct action (/me) code
 func (b *Bmattermost) replaceAction(text string) (string, bool) {
 	if strings.HasPrefix(text, "*") && strings.HasSuffix(text, "*") {
-		return strings.Replace(text, "*", "", -1), true
+		return strings.ReplaceAll(text, "*", ""), true
 	}
+
 	return text, false
 }
 
 func (b *Bmattermost) cacheAvatar(msg *config.Message) (string, error) {
-	fi := msg.Extra["file"][0].(config.FileInfo)
+	file := msg.Extra["file"][0]
+	fi, _ := file.(config.FileInfo)
 	/* if we have a sha we have successfully uploaded the file to the media server,
 	so we can now cache the sha */
 	if fi.SHA != "" {
 		b.Log.Debugf("Added %s to %s in avatarMap", fi.SHA, msg.UserID)
 		b.avatarMap[msg.UserID] = fi.SHA
 	}
+
 	return "", nil
 }
 
@@ -124,7 +137,7 @@ func (b *Bmattermost) sendWebhook(msg config.Message) (string, error) {
 	if msg.Extra != nil {
 		// this sends a message only if we received a config.EVENT_FILE_FAILURE_SIZE
 		for _, rmsg := range helper.HandleExtra(&msg, b.General) {
-			rmsg := rmsg // scopelint
+			// scopelint
 			iconURL := config.GetIconURL(&rmsg, b.GetString("iconurl"))
 			matterMessage := matterhook.OMessage{
 				IconURL:  iconURL,
@@ -133,8 +146,11 @@ func (b *Bmattermost) sendWebhook(msg config.Message) (string, error) {
 				Text:     rmsg.Text,
 				Props:    make(map[string]interface{}),
 			}
+
 			matterMessage.Props["matterbridge_"+b.uuid] = true
-			if err := b.mh.Send(matterMessage); err != nil {
+
+			err := b.mh.Send(matterMessage)
+			if err != nil {
 				b.Log.Errorf("sendWebhook failed: %s ", err)
 			}
 		}
@@ -142,7 +158,7 @@ func (b *Bmattermost) sendWebhook(msg config.Message) (string, error) {
 		// webhook doesn't support file uploads, so we add the url manually
 		if len(msg.Extra["file"]) > 0 {
 			for _, f := range msg.Extra["file"] {
-				fi := f.(config.FileInfo)
+				fi, _ := f.(config.FileInfo)
 				if fi.URL != "" {
 					msg.Text += " " + fi.URL
 				}
@@ -151,6 +167,7 @@ func (b *Bmattermost) sendWebhook(msg config.Message) (string, error) {
 	}
 
 	iconURL := config.GetIconURL(&msg, b.GetString("iconurl"))
+
 	matterMessage := matterhook.OMessage{
 		IconURL:  iconURL,
 		Channel:  msg.Channel,
@@ -161,12 +178,15 @@ func (b *Bmattermost) sendWebhook(msg config.Message) (string, error) {
 	if msg.Avatar != "" {
 		matterMessage.IconURL = msg.Avatar
 	}
+
 	matterMessage.Props["matterbridge_"+b.uuid] = true
+
 	err := b.mh.Send(matterMessage)
 	if err != nil {
 		b.Log.Info(err)
 		return "", err
 	}
+
 	return "", nil
 }
 
@@ -198,6 +218,7 @@ func (b *Bmattermost) skipMessage(message *matterclient.Message) bool {
 		}
 
 		b.Log.Debugf("Sending JOIN_LEAVE event from %s to gateway", b.Account)
+
 		b.Remote <- config.Message{
 			Username: "system",
 			Text:     message.Text,
@@ -205,6 +226,7 @@ func (b *Bmattermost) skipMessage(message *matterclient.Message) bool {
 			Account:  b.Account,
 			Event:    config.EventJoinLeave,
 		}
+
 		return true
 	}
 
@@ -239,16 +261,18 @@ func (b *Bmattermost) skipMessage(message *matterclient.Message) bool {
 	}
 
 	// ignore messages from other teams than ours
-	if message.Raw.GetData()["team_id"].(string) != b.TeamID {
+	team_id, _ := message.Raw.GetData()["team_id"].(string)
+	if team_id != b.TeamID {
 		b.Log.Debug("message from other team, ignoring")
 		return true
 	}
 
 	// only handle posted, edited or deleted events
-	if !(message.Raw.EventType() == "posted" || message.Raw.EventType() == model.WebsocketEventPostEdited ||
-		message.Raw.EventType() == model.WebsocketEventPostDeleted) {
+	if message.Raw.EventType() != "posted" && message.Raw.EventType() != model.WebsocketEventPostEdited &&
+		message.Raw.EventType() != model.WebsocketEventPostDeleted {
 		return true
 	}
+
 	return false
 }
 
@@ -265,7 +289,9 @@ func (b *Bmattermost) getVersion() string {
 		return ""
 	}
 
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	return resp.Header.Get("X-Version-Id")
 }

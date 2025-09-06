@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"regexp"
 	"strings"
@@ -47,6 +46,7 @@ func New(rootLogger *logrus.Logger, cfg *config.Gateway, r *Router) *Gateway {
 	logger := rootLogger.WithFields(logrus.Fields{"prefix": "gateway"})
 
 	cache, _ := lru.New(5000)
+
 	gw := &Gateway{
 		Channels: make(map[string]*config.ChannelInfo),
 		Message:  r.Message,
@@ -56,9 +56,12 @@ func New(rootLogger *logrus.Logger, cfg *config.Gateway, r *Router) *Gateway {
 		Messages: cache,
 		logger:   logger,
 	}
-	if err := gw.AddConfig(cfg); err != nil {
+
+	err := gw.AddConfig(cfg)
+	if err != nil {
 		logger.Errorf("Failed to add configuration to gateway: %#v", err)
 	}
+
 	return gw
 }
 
@@ -72,13 +75,16 @@ func (gw *Gateway) FindCanonicalMsgID(protocol string, mID string) string {
 	// If not keyed, iterate through cache for downstream, and infer upstream.
 	for _, mid := range gw.Messages.Keys() {
 		v, _ := gw.Messages.Peek(mid)
-		ids := v.([]*BrMsgID)
+
+		ids, _ := v.([]*BrMsgID)
 		for _, downstreamMsgObj := range ids {
 			if ID == downstreamMsgObj.ID {
-				return mid.(string)
+				mid2, _ := mid.(string)
+				return mid2
 			}
 		}
 	}
+
 	return ""
 }
 
@@ -99,333 +105,32 @@ func (gw *Gateway) AddBridge(cfg *config.Bridge) error {
 		if _, ok := gw.Router.BridgeMap[br.Protocol]; !ok {
 			gw.logger.Fatalf("Incorrect protocol %s specified in gateway configuration %s, exiting.", br.Protocol, cfg.Account)
 		}
+
 		br.Bridger = gw.Router.BridgeMap[br.Protocol](brconfig)
 	}
+
 	gw.mapChannelsToBridge(br)
 	gw.Bridges[cfg.Account] = br
-	return nil
-}
 
-func (gw *Gateway) checkConfig(cfg *config.Bridge) {
-	match := false
-	for _, key := range gw.Router.Config.Viper().AllKeys() {
-		if strings.HasPrefix(key, strings.ToLower(cfg.Account)) {
-			match = true
-			break
-		}
-	}
-	if !match {
-		gw.logger.Fatalf("Account %s defined in gateway %s but no configuration found, exiting.", cfg.Account, gw.Name)
-	}
+	return nil
 }
 
 // AddConfig associates a new configuration with the gateway object.
 func (gw *Gateway) AddConfig(cfg *config.Gateway) error {
 	gw.Name = cfg.Name
+
 	gw.MyConfig = cfg
-	if err := gw.mapChannels(); err != nil {
-		gw.logger.Errorf("mapChannels() failed: %s", err)
-	}
+	gw.mapChannels()
+
 	for _, br := range append(gw.MyConfig.In, append(gw.MyConfig.InOut, gw.MyConfig.Out...)...) {
-		br := br // scopelint
+		// scopelint
 		err := gw.AddBridge(&br)
 		if err != nil {
 			return err
 		}
 	}
+
 	return nil
-}
-
-func (gw *Gateway) mapChannelsToBridge(br *bridge.Bridge) {
-	for ID, channel := range gw.Channels {
-		if br.Account == channel.Account {
-			br.Channels[ID] = *channel
-		}
-	}
-}
-
-func (gw *Gateway) reconnectBridge(br *bridge.Bridge) {
-	if err := br.Disconnect(); err != nil {
-		gw.logger.Errorf("Disconnect() %s failed: %s", br.Account, err)
-	}
-	time.Sleep(time.Second * 5)
-RECONNECT:
-	gw.logger.Infof("Reconnecting %s", br.Account)
-	err := br.Connect()
-	if err != nil {
-		gw.logger.Errorf("Reconnection failed: %s. Trying again in 60 seconds", err)
-		time.Sleep(time.Second * 60)
-		goto RECONNECT
-	}
-	br.Joined = make(map[string]bool)
-	if err := br.JoinChannels(); err != nil {
-		gw.logger.Errorf("JoinChannels() %s failed: %s", br.Account, err)
-	}
-}
-
-func (gw *Gateway) mapChannelConfig(cfg []config.Bridge, direction string) {
-	for _, br := range cfg {
-		if isAPI(br.Account) {
-			br.Channel = apiProtocol
-		}
-		// make sure to lowercase irc channels in config #348
-		if strings.HasPrefix(br.Account, "irc.") {
-			br.Channel = strings.ToLower(br.Channel)
-		}
-		if strings.HasPrefix(br.Account, "mattermost.") && strings.HasPrefix(br.Channel, "#") {
-			gw.logger.Errorf("Mattermost channels do not start with a #: remove the # in %s", br.Channel)
-			os.Exit(1)
-		}
-		if strings.HasPrefix(br.Account, "zulip.") && !strings.Contains(br.Channel, "/topic:") {
-			gw.logger.Errorf("Breaking change, since matterbridge 1.14.0 zulip channels need to specify the topic with channel/topic:mytopic in %s of %s", br.Channel, br.Account)
-			os.Exit(1)
-		}
-		ID := br.Channel + br.Account
-		if _, ok := gw.Channels[ID]; !ok {
-			channel := &config.ChannelInfo{
-				Name:        br.Channel,
-				Direction:   direction,
-				ID:          ID,
-				Options:     br.Options,
-				Account:     br.Account,
-				SameChannel: make(map[string]bool),
-			}
-			channel.SameChannel[gw.Name] = br.SameChannel
-			gw.Channels[channel.ID] = channel
-		} else {
-			// if we already have a key and it's not our current direction it means we have a bidirectional inout
-			if gw.Channels[ID].Direction != direction {
-				gw.Channels[ID].Direction = "inout"
-			}
-		}
-		gw.Channels[ID].SameChannel[gw.Name] = br.SameChannel
-	}
-}
-
-func (gw *Gateway) mapChannels() error {
-	gw.mapChannelConfig(gw.MyConfig.In, "in")
-	gw.mapChannelConfig(gw.MyConfig.Out, "out")
-	gw.mapChannelConfig(gw.MyConfig.InOut, "inout")
-	return nil
-}
-
-func (gw *Gateway) getDestChannel(msg *config.Message, dest bridge.Bridge) []config.ChannelInfo {
-	var channels []config.ChannelInfo
-
-	// for messages received from the api check that the gateway is the specified one
-	if msg.Protocol == apiProtocol && gw.Name != msg.Gateway {
-		return channels
-	}
-
-	// discord join/leave is for the whole bridge, isn't a per channel join/leave
-	if msg.Event == config.EventJoinLeave && getProtocol(msg) == "discord" && msg.Channel == "" {
-		for _, channel := range gw.Channels {
-			if channel.Account == dest.Account && strings.Contains(channel.Direction, "out") &&
-				gw.validGatewayDest(msg) {
-				channels = append(channels, *channel)
-			}
-		}
-		return channels
-	}
-
-	// if source channel is in only, do nothing
-	for _, channel := range gw.Channels {
-		// lookup the channel from the message
-		if channel.ID == getChannelID(msg) {
-			// we only have destinations if the original message is from an "in" (sending) channel
-			if !strings.Contains(channel.Direction, "in") {
-				return channels
-			}
-			continue
-		}
-	}
-	for _, channel := range gw.Channels {
-		if _, ok := gw.Channels[getChannelID(msg)]; !ok {
-			continue
-		}
-
-		// do samechannelgateway logic
-		if channel.SameChannel[msg.Gateway] {
-			if msg.Channel == channel.Name && msg.Account != dest.Account {
-				channels = append(channels, *channel)
-			}
-			continue
-		}
-		if strings.Contains(channel.Direction, "out") && channel.Account == dest.Account && gw.validGatewayDest(msg) {
-			channels = append(channels, *channel)
-		}
-	}
-	return channels
-}
-
-func (gw *Gateway) getDestMsgID(msgID string, dest *bridge.Bridge, channel *config.ChannelInfo) string {
-	if res, ok := gw.Messages.Get(msgID); ok {
-		IDs := res.([]*BrMsgID)
-		for _, id := range IDs {
-			// check protocol, bridge name and channelname
-			// for people that reuse the same bridge multiple times. see #342
-			if dest.Protocol == id.br.Protocol && dest.Name == id.br.Name && channel.ID == id.ChannelID {
-				return strings.Replace(id.ID, dest.Protocol+" ", "", 1)
-			}
-		}
-	}
-	return ""
-}
-
-// ignoreTextEmpty returns true if we need to ignore a message with an empty text.
-func (gw *Gateway) ignoreTextEmpty(msg *config.Message) bool {
-	if msg.Text != "" {
-		return false
-	}
-	if msg.Event == config.EventUserTyping {
-		return false
-	}
-	// we have an attachment or actual bytes, do not ignore
-	if msg.Extra != nil &&
-		(msg.Extra["attachments"] != nil ||
-			len(msg.Extra["file"]) > 0 ||
-			len(msg.Extra[config.EventFileFailureSize]) > 0) {
-		return false
-	}
-	gw.logger.Debugf("ignoring empty message %#v from %s", msg, msg.Account)
-	return true
-}
-
-func (gw *Gateway) ignoreMessage(msg *config.Message) bool {
-	// if we don't have the bridge, ignore it
-	if _, ok := gw.Bridges[msg.Account]; !ok {
-		return true
-	}
-
-	igNicks := strings.Fields(gw.Bridges[msg.Account].GetString("IgnoreNicks"))
-	igMessages := strings.Fields(gw.Bridges[msg.Account].GetString("IgnoreMessages"))
-	if gw.ignoreTextEmpty(msg) || gw.ignoreText(msg.Username, igNicks) || gw.ignoreText(msg.Text, igMessages) || gw.ignoreFilesComment(msg.Extra, igMessages) {
-		return true
-	}
-
-	return false
-}
-
-// ignoreFilesComment returns true if we need to ignore a file with matched comment.
-func (gw *Gateway) ignoreFilesComment(extra map[string][]interface{}, igMessages []string) bool {
-	if extra == nil {
-		return false
-	}
-	for _, f := range extra["file"] {
-		fi, ok := f.(config.FileInfo)
-		if !ok {
-			continue
-		}
-		if gw.ignoreText(fi.Comment, igMessages) {
-			return true
-		}
-	}
-	return false
-}
-
-func (gw *Gateway) modifyUsername(msg *config.Message, dest *bridge.Bridge) string {
-	if dest.GetBool("StripNick") {
-		re := regexp.MustCompile("[^a-zA-Z0-9]+")
-		msg.Username = re.ReplaceAllString(msg.Username, "")
-	}
-	nick := dest.GetString("RemoteNickFormat")
-
-	// loop to replace nicks
-	br := gw.Bridges[msg.Account]
-	for _, outer := range br.GetStringSlice2D("ReplaceNicks") {
-		search := outer[0]
-		replace := outer[1]
-		// TODO move compile to bridge init somewhere
-		re, err := regexp.Compile(search)
-		if err != nil {
-			gw.logger.Errorf("regexp in %s failed: %s", msg.Account, err)
-			break
-		}
-		msg.Username = re.ReplaceAllString(msg.Username, replace)
-	}
-
-	if len(msg.Username) > 0 {
-		// fix utf-8 issue #193
-		i := 0
-		for index := range msg.Username {
-			if i == 1 {
-				i = index
-				break
-			}
-			i++
-		}
-		nick = strings.ReplaceAll(nick, "{NOPINGNICK}", msg.Username[:i]+"\u200b"+msg.Username[i:])
-	}
-
-	nick = strings.ReplaceAll(nick, "{BRIDGE}", br.Name)
-	nick = strings.ReplaceAll(nick, "{PROTOCOL}", br.Protocol)
-	nick = strings.ReplaceAll(nick, "{GATEWAY}", gw.Name)
-	nick = strings.ReplaceAll(nick, "{LABEL}", br.GetString("Label"))
-	nick = strings.ReplaceAll(nick, "{NICK}", msg.Username)
-	nick = strings.ReplaceAll(nick, "{USERID}", msg.UserID)
-	nick = strings.ReplaceAll(nick, "{CHANNEL}", msg.Channel)
-	tengoNick, err := gw.modifyUsernameTengo(msg, br)
-	if err != nil {
-		gw.logger.Errorf("modifyUsernameTengo error: %s", err)
-	}
-	nick = strings.ReplaceAll(nick, "{TENGO}", tengoNick)
-	return nick
-}
-
-func (gw *Gateway) modifyAvatar(msg *config.Message, dest *bridge.Bridge) string {
-	iconurl := dest.GetString("IconURL")
-	iconurl = strings.Replace(iconurl, "{NICK}", msg.Username, -1)
-	if msg.Avatar == "" {
-		msg.Avatar = iconurl
-	}
-	return msg.Avatar
-}
-
-func (gw *Gateway) modifyMessage(msg *config.Message) {
-	if gw.BridgeValues().General.TengoModifyMessage != "" {
-		gw.logger.Warnf("General TengoModifyMessage=%s is deprecated and will be removed in v1.20.0, please move to Tengo InMessage=%s", gw.BridgeValues().General.TengoModifyMessage, gw.BridgeValues().General.TengoModifyMessage)
-	}
-
-	if err := modifyInMessageTengo(gw.BridgeValues().General.TengoModifyMessage, msg); err != nil {
-		gw.logger.Errorf("TengoModifyMessage failed: %s", err)
-	}
-
-	inMessage := gw.BridgeValues().Tengo.InMessage
-	if inMessage == "" {
-		inMessage = gw.BridgeValues().Tengo.Message
-		if inMessage != "" {
-			gw.logger.Warnf("Tengo Message=%s is deprecated and will be removed in v1.20.0, please move to Tengo InMessage=%s", inMessage, inMessage)
-		}
-	}
-
-	if err := modifyInMessageTengo(inMessage, msg); err != nil {
-		gw.logger.Errorf("Tengo.Message failed: %s", err)
-	}
-
-	// replace :emoji: to unicode
-	emoji.ReplacePadding = ""
-	msg.Text = emoji.Sprint(msg.Text)
-
-	br := gw.Bridges[msg.Account]
-	// loop to replace messages
-	for _, outer := range br.GetStringSlice2D("ReplaceMessages") {
-		search := outer[0]
-		replace := outer[1]
-		// TODO move compile to bridge init somewhere
-		re, err := regexp.Compile(search)
-		if err != nil {
-			gw.logger.Errorf("regexp in %s failed: %s", msg.Account, err)
-			break
-		}
-		msg.Text = re.ReplaceAllString(msg.Text, replace)
-	}
-
-	gw.handleExtractNicks(msg)
-
-	// messages from api have Gateway specified, don't overwrite
-	if msg.Protocol != apiProtocol {
-		msg.Gateway = gw.Name
-	}
 }
 
 // SendMessage sends a message (with specified parentID) to the channel on the selected
@@ -519,7 +224,350 @@ func (gw *Gateway) SendMessage(
 		return mID, nil
 		// brMsgIDs = append(brMsgIDs, &BrMsgID{dest, dest.Protocol + " " + mID, channel.ID})
 	}
+
 	return "", nil
+}
+
+func (gw *Gateway) checkConfig(cfg *config.Bridge) {
+	match := false
+
+	for _, key := range gw.Router.Config.Viper().AllKeys() {
+		if strings.HasPrefix(key, strings.ToLower(cfg.Account)) {
+			match = true
+			break
+		}
+	}
+
+	if !match {
+		gw.logger.Fatalf("Account %s defined in gateway %s but no configuration found, exiting.", cfg.Account, gw.Name)
+	}
+}
+
+func (gw *Gateway) mapChannelsToBridge(br *bridge.Bridge) {
+	for ID, channel := range gw.Channels {
+		if br.Account == channel.Account {
+			br.Channels[ID] = *channel
+		}
+	}
+}
+
+func (gw *Gateway) reconnectBridge(br *bridge.Bridge) {
+	err := br.Disconnect()
+	if err != nil {
+		gw.logger.Errorf("Disconnect() %s failed: %s", br.Account, err)
+	}
+
+	time.Sleep(time.Second * 5)
+
+RECONNECT:
+	gw.logger.Infof("Reconnecting %s", br.Account)
+
+	err = br.Connect()
+	if err != nil {
+		gw.logger.Errorf("Reconnection failed: %s. Trying again in 60 seconds", err)
+		time.Sleep(time.Second * 60)
+
+		goto RECONNECT
+	}
+
+	br.Joined = make(map[string]bool)
+
+	err = br.JoinChannels()
+	if err != nil {
+		gw.logger.Errorf("JoinChannels() %s failed: %s", br.Account, err)
+	}
+}
+
+func (gw *Gateway) mapChannelConfig(cfg []config.Bridge, direction string) {
+	for _, br := range cfg {
+		if isAPI(br.Account) {
+			br.Channel = apiProtocol
+		}
+		// make sure to lowercase irc channels in config #348
+		if strings.HasPrefix(br.Account, "irc.") {
+			br.Channel = strings.ToLower(br.Channel)
+		}
+
+		if strings.HasPrefix(br.Account, "mattermost.") && strings.HasPrefix(br.Channel, "#") {
+			gw.logger.Errorf("Mattermost channels do not start with a #: remove the # in %s", br.Channel)
+			os.Exit(1)
+		}
+
+		if strings.HasPrefix(br.Account, "zulip.") && !strings.Contains(br.Channel, "/topic:") {
+			gw.logger.Errorf("Breaking change, since matterbridge 1.14.0 zulip channels need to specify the topic with channel/topic:mytopic in %s of %s", br.Channel, br.Account)
+			os.Exit(1)
+		}
+
+		ID := br.Channel + br.Account
+		if _, ok := gw.Channels[ID]; !ok {
+			channel := &config.ChannelInfo{
+				Name:        br.Channel,
+				Direction:   direction,
+				ID:          ID,
+				Options:     br.Options,
+				Account:     br.Account,
+				SameChannel: make(map[string]bool),
+			}
+			channel.SameChannel[gw.Name] = br.SameChannel
+			gw.Channels[channel.ID] = channel
+		} else if gw.Channels[ID].Direction != direction {
+			// if we already have a key and it's not our current direction it means we have a bidirectional inout
+			gw.Channels[ID].Direction = "inout"
+		}
+
+		gw.Channels[ID].SameChannel[gw.Name] = br.SameChannel
+	}
+}
+
+func (gw *Gateway) mapChannels() {
+	gw.mapChannelConfig(gw.MyConfig.In, "in")
+	gw.mapChannelConfig(gw.MyConfig.Out, "out")
+	gw.mapChannelConfig(gw.MyConfig.InOut, "inout")
+}
+
+func (gw *Gateway) getDestChannel(msg *config.Message, dest bridge.Bridge) []config.ChannelInfo {
+	var channels []config.ChannelInfo
+
+	// for messages received from the api check that the gateway is the specified one
+	if msg.Protocol == apiProtocol && gw.Name != msg.Gateway {
+		return channels
+	}
+
+	// discord join/leave is for the whole bridge, isn't a per channel join/leave
+	if msg.Event == config.EventJoinLeave && getProtocol(msg) == "discord" && msg.Channel == "" {
+		for _, channel := range gw.Channels {
+			if channel.Account == dest.Account && strings.Contains(channel.Direction, "out") &&
+				gw.validGatewayDest(msg) {
+				channels = append(channels, *channel)
+			}
+		}
+
+		return channels
+	}
+
+	// if source channel is in only, do nothing
+	for _, channel := range gw.Channels {
+		// lookup the channel from the message
+		if channel.ID == getChannelID(msg) {
+			// we only have destinations if the original message is from an "in" (sending) channel
+			if !strings.Contains(channel.Direction, "in") {
+				return channels
+			}
+
+			continue
+		}
+	}
+
+	for _, channel := range gw.Channels {
+		if _, ok := gw.Channels[getChannelID(msg)]; !ok {
+			continue
+		}
+
+		// do samechannelgateway logic
+		if channel.SameChannel[msg.Gateway] {
+			if msg.Channel == channel.Name && msg.Account != dest.Account {
+				channels = append(channels, *channel)
+			}
+
+			continue
+		}
+
+		if strings.Contains(channel.Direction, "out") && channel.Account == dest.Account && gw.validGatewayDest(msg) {
+			channels = append(channels, *channel)
+		}
+	}
+
+	return channels
+}
+
+func (gw *Gateway) getDestMsgID(msgID string, dest *bridge.Bridge, channel *config.ChannelInfo) string {
+	if res, ok := gw.Messages.Get(msgID); ok {
+		IDs, _ := res.([]*BrMsgID)
+		for _, id := range IDs {
+			// check protocol, bridge name and channelname
+			// for people that reuse the same bridge multiple times. see #342
+			if dest.Protocol == id.br.Protocol && dest.Name == id.br.Name && channel.ID == id.ChannelID {
+				return strings.Replace(id.ID, dest.Protocol+" ", "", 1)
+			}
+		}
+	}
+
+	return ""
+}
+
+// ignoreTextEmpty returns true if we need to ignore a message with an empty text.
+func (gw *Gateway) ignoreTextEmpty(msg *config.Message) bool {
+	if msg.Text != "" {
+		return false
+	}
+
+	if msg.Event == config.EventUserTyping {
+		return false
+	}
+	// we have an attachment or actual bytes, do not ignore
+	if msg.Extra != nil &&
+		(msg.Extra["attachments"] != nil ||
+			len(msg.Extra["file"]) > 0 ||
+			len(msg.Extra[config.EventFileFailureSize]) > 0) {
+		return false
+	}
+
+	gw.logger.Debugf("ignoring empty message %#v from %s", msg, msg.Account)
+
+	return true
+}
+
+func (gw *Gateway) ignoreMessage(msg *config.Message) bool {
+	// if we don't have the bridge, ignore it
+	if _, ok := gw.Bridges[msg.Account]; !ok {
+		return true
+	}
+
+	igNicks := strings.Fields(gw.Bridges[msg.Account].GetString("IgnoreNicks"))
+
+	igMessages := strings.Fields(gw.Bridges[msg.Account].GetString("IgnoreMessages"))
+	if gw.ignoreTextEmpty(msg) || gw.ignoreText(msg.Username, igNicks) || gw.ignoreText(msg.Text, igMessages) || gw.ignoreFilesComment(msg.Extra, igMessages) {
+		return true
+	}
+
+	return false
+}
+
+// ignoreFilesComment returns true if we need to ignore a file with matched comment.
+func (gw *Gateway) ignoreFilesComment(extra map[string][]interface{}, igMessages []string) bool {
+	if extra == nil {
+		return false
+	}
+
+	for _, f := range extra["file"] {
+		fi, ok := f.(config.FileInfo)
+		if !ok {
+			continue
+		}
+
+		if gw.ignoreText(fi.Comment, igMessages) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (gw *Gateway) modifyUsername(msg *config.Message, dest *bridge.Bridge) string {
+	if dest.GetBool("StripNick") {
+		re := regexp.MustCompile("[^a-zA-Z0-9]+")
+		msg.Username = re.ReplaceAllString(msg.Username, "")
+	}
+
+	nick := dest.GetString("RemoteNickFormat")
+
+	// loop to replace nicks
+	br := gw.Bridges[msg.Account]
+	for _, outer := range br.GetStringSlice2D("ReplaceNicks") {
+		search := outer[0]
+		replace := outer[1]
+		// TODO move compile to bridge init somewhere
+		re, err := regexp.Compile(search)
+		if err != nil {
+			gw.logger.Errorf("regexp in %s failed: %s", msg.Account, err)
+			break
+		}
+
+		msg.Username = re.ReplaceAllString(msg.Username, replace)
+	}
+
+	if len(msg.Username) > 0 {
+		// fix utf-8 issue #193
+		i := 0
+		for index := range msg.Username {
+			if i == 1 {
+				i = index
+				break
+			}
+
+			i++
+		}
+
+		nick = strings.ReplaceAll(nick, "{NOPINGNICK}", msg.Username[:i]+"\u200b"+msg.Username[i:])
+	}
+
+	nick = strings.ReplaceAll(nick, "{BRIDGE}", br.Name)
+	nick = strings.ReplaceAll(nick, "{PROTOCOL}", br.Protocol)
+	nick = strings.ReplaceAll(nick, "{GATEWAY}", gw.Name)
+	nick = strings.ReplaceAll(nick, "{LABEL}", br.GetString("Label"))
+	nick = strings.ReplaceAll(nick, "{NICK}", msg.Username)
+	nick = strings.ReplaceAll(nick, "{USERID}", msg.UserID)
+	nick = strings.ReplaceAll(nick, "{CHANNEL}", msg.Channel)
+
+	tengoNick, err := gw.modifyUsernameTengo(msg, br)
+	if err != nil {
+		gw.logger.Errorf("modifyUsernameTengo error: %s", err)
+	}
+
+	nick = strings.ReplaceAll(nick, "{TENGO}", tengoNick)
+
+	return nick
+}
+
+func (gw *Gateway) modifyAvatar(msg *config.Message, dest *bridge.Bridge) string {
+	iconurl := dest.GetString("IconURL")
+
+	iconurl = strings.ReplaceAll(iconurl, "{NICK}", msg.Username)
+	if msg.Avatar == "" {
+		msg.Avatar = iconurl
+	}
+
+	return msg.Avatar
+}
+
+func (gw *Gateway) modifyMessage(msg *config.Message) {
+	if gw.BridgeValues().General.TengoModifyMessage != "" {
+		gw.logger.Warnf("General TengoModifyMessage=%s is deprecated and will be removed in v1.20.0, please move to Tengo InMessage=%s", gw.BridgeValues().General.TengoModifyMessage, gw.BridgeValues().General.TengoModifyMessage)
+	}
+
+	err := modifyInMessageTengo(gw.BridgeValues().General.TengoModifyMessage, msg)
+	if err != nil {
+		gw.logger.Errorf("TengoModifyMessage failed: %s", err)
+	}
+
+	inMessage := gw.BridgeValues().Tengo.InMessage
+	if inMessage == "" {
+		inMessage = gw.BridgeValues().Tengo.Message
+		if inMessage != "" {
+			gw.logger.Warnf("Tengo Message=%s is deprecated and will be removed in v1.20.0, please move to Tengo InMessage=%s", inMessage, inMessage)
+		}
+	}
+
+	err = modifyInMessageTengo(inMessage, msg)
+	if err != nil {
+		gw.logger.Errorf("Tengo.Message failed: %s", err)
+	}
+
+	// replace :emoji: to unicode
+	emoji.ReplacePadding = ""
+	msg.Text = emoji.Sprint(msg.Text)
+
+	br := gw.Bridges[msg.Account]
+	// loop to replace messages
+	for _, outer := range br.GetStringSlice2D("ReplaceMessages") {
+		search := outer[0]
+		replace := outer[1]
+		// TODO move compile to bridge init somewhere
+		re, err := regexp.Compile(search)
+		if err != nil {
+			gw.logger.Errorf("regexp in %s failed: %s", msg.Account, err)
+			break
+		}
+
+		msg.Text = re.ReplaceAllString(msg.Text, replace)
+	}
+
+	gw.handleExtractNicks(msg)
+
+	// messages from api have Gateway specified, don't overwrite
+	if msg.Protocol != apiProtocol {
+		msg.Gateway = gw.Name
+	}
 }
 
 func (gw *Gateway) validGatewayDest(msg *config.Message) bool {
@@ -546,11 +594,13 @@ func (gw *Gateway) ignoreText(text string, input []string) bool {
 			gw.logger.Errorf("incorrect regexp %s", entry)
 			continue
 		}
+
 		if re.MatchString(text) {
 			gw.logger.Debugf("matching %s. ignoring %s", entry, text)
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -563,10 +613,12 @@ func modifyInMessageTengo(filename string, msg *config.Message) error {
 	if filename == "" {
 		return nil
 	}
-	res, err := ioutil.ReadFile(filename)
+
+	res, err := os.ReadFile(filename)
 	if err != nil {
 		return err
 	}
+
 	s := tengo.NewScript(res)
 	s.SetImports(stdlib.GetModuleMap(stdlib.AllModuleNames()...))
 	_ = s.Add("msgText", msg.Text)
@@ -574,15 +626,20 @@ func modifyInMessageTengo(filename string, msg *config.Message) error {
 	_ = s.Add("msgUserID", msg.UserID)
 	_ = s.Add("msgAccount", msg.Account)
 	_ = s.Add("msgChannel", msg.Channel)
+
 	c, err := s.Compile()
 	if err != nil {
 		return err
 	}
-	if err := c.Run(); err != nil {
+
+	err = c.Run()
+	if err != nil {
 		return err
 	}
+
 	msg.Text = c.Get("msgText").String()
 	msg.Username = c.Get("msgUsername").String()
+
 	return nil
 }
 
@@ -591,10 +648,12 @@ func (gw *Gateway) modifyUsernameTengo(msg *config.Message, br *bridge.Bridge) (
 	if filename == "" {
 		return "", nil
 	}
-	res, err := ioutil.ReadFile(filename)
+
+	res, err := os.ReadFile(filename)
 	if err != nil {
 		return "", err
 	}
+
 	s := tengo.NewScript(res)
 	s.SetImports(stdlib.GetModuleMap(stdlib.AllModuleNames()...))
 	_ = s.Add("result", "")
@@ -610,18 +669,23 @@ func (gw *Gateway) modifyUsernameTengo(msg *config.Message, br *bridge.Bridge) (
 	_ = s.Add("protocol", br.Protocol)
 	_ = s.Add("bridge", br.Name)
 	_ = s.Add("gateway", gw.Name)
+
 	c, err := s.Compile()
 	if err != nil {
 		return "", err
 	}
-	if err := c.Run(); err != nil {
+
+	err = c.Run()
+	if err != nil {
 		return "", err
 	}
+
 	return c.Get("result").String(), nil
 }
 
 func (gw *Gateway) modifyOutMessageTengo(origmsg *config.Message, msg *config.Message, br *bridge.Bridge) (bool, error) {
 	filename := gw.BridgeValues().Tengo.OutMessage
+
 	var (
 		res  []byte
 		err  error
@@ -634,7 +698,7 @@ func (gw *Gateway) modifyOutMessageTengo(origmsg *config.Message, msg *config.Me
 			return drop, err
 		}
 	} else {
-		res, err = ioutil.ReadFile(filename)
+		res, err = os.ReadFile(filename)
 		if err != nil {
 			return drop, err
 		}
@@ -657,12 +721,14 @@ func (gw *Gateway) modifyOutMessageTengo(origmsg *config.Message, msg *config.Me
 	_ = s.Add("msgUsername", msg.Username)
 	_ = s.Add("msgUserID", msg.UserID)
 	_ = s.Add("msgDrop", drop)
+
 	c, err := s.Compile()
 	if err != nil {
 		return drop, err
 	}
 
-	if err := c.Run(); err != nil {
+	err = c.Run()
+	if err != nil {
 		return drop, err
 	}
 
