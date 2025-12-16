@@ -1,4 +1,4 @@
-FROM alpine AS builder
+FROM golang:1.22-alpine AS builder
 
 COPY . /go/src/matterbridge
 RUN apk --no-cache add go git \
